@@ -728,6 +728,40 @@ function findHeaderRow(ws){
   }
   return 3; // repli raisonnable si l'en-tête n'est pas détecté
 }
+function normalizeHeader(s){
+  return String(s||'').toLowerCase()
+    .normalize('NFD').replace(/[\u0300-\u036f]/g,'')
+    .replace(/[^a-z0-9]+/g,' ').trim();
+}
+function buildColumnMap(ws, headerRow, maxCol){
+  const colTexts = [];
+  for(let c=1; c<=maxCol; c++){
+    let text = '';
+    for(let r=Math.max(1,headerRow-1); r<=headerRow+2; r++){
+      const v = cellVal(ws, r, c);
+      if(v) text += ' ' + normalizeHeader(v);
+    }
+    colTexts.push(text.trim());
+  }
+  const find = (predicate) => {
+    for(let i=0;i<colTexts.length;i++){ if(predicate(colTexts[i])) return i+1; }
+    return null;
+  };
+  return {
+    nom: find(t => t.includes('prenom') || (t.includes(' nom') || t.startsWith('nom'))),
+    fonction: find(t => t.includes('fonction') || t.includes('poste')),
+    parts: find(t => t.includes('part')),
+    categorie: find(t => t.includes('categorie')),
+    salaireBase: find(t => t.includes('salaire') && t.includes('base')),
+    sursalaire: find(t => t.includes('sursalaire')),
+    congesPayes: find(t => t.includes('conge')),
+    indemniteTel: find(t => t.includes('telephone')),
+    indemnitePeag: find(t => t.includes('peag')),
+    ipm: find(t => /(^| )ipm( |$)/.test(t)),
+    ipresRC: find(t => t.includes('ipres') && (t.includes(' rc') || t.includes('rcc') || t.endsWith('rc')) && !t.includes('bi ') && !t.includes('base')),
+    colTexts
+  };
+}
 async function importVRSRecapFromXlsx(arrayBuffer, companyName){
   await ensureXLSXLib();
   const wb = XLSX.read(arrayBuffer, {type:'array'});
@@ -743,12 +777,18 @@ async function importVRSRecapFromXlsx(arrayBuffer, companyName){
     const ws = wb.Sheets[sheetName];
     const range = XLSX.utils.decode_range(ws['!ref']||'A1:A1');
     const headerRow = findHeaderRow(ws);
+    const cm = buildColumnMap(ws, headerRow, range.e.c+1);
+    // Repli sur la disposition du modèle d'origine si une colonne n'est pas identifiée par son en-tête
+    const col = {
+      nom: cm.nom || 1, fonction: cm.fonction || 2, parts: cm.parts || 3, categorie: cm.categorie || 4,
+      salaireBase: cm.salaireBase || 5, sursalaire: cm.sursalaire || 6, congesPayes: cm.congesPayes || 8,
+      indemniteTel: cm.indemniteTel || 10, indemnitePeag: cm.indemnitePeag || 11,
+      ipresRC: cm.ipresRC || 16, ipm: cm.ipm || 19
+    };
     let found = 0;
     let blancsConsecutifs = 0;
-    const scanLog = [];
     for(let r = headerRow+1; r <= range.e.r+1; r++){
-      const nameVal = cellVal(ws, r, 1);
-      scanLog.push('l'+r+'='+JSON.stringify(nameVal));
+      const nameVal = cellVal(ws, r, col.nom);
       if(!nameVal || String(nameVal).trim()===''){
         blancsConsecutifs++;
         if(blancsConsecutifs >= 3) break; // 3 lignes vides d'affilée = fin de la liste des salariés
@@ -757,17 +797,17 @@ async function importVRSRecapFromXlsx(arrayBuffer, companyName){
       blancsConsecutifs = 0;
       const fullName = String(nameVal).trim();
       if(/^total/i.test(fullName) || /masse\s+salariale/i.test(fullName)) continue; // ligne de total, pas un salarié
-      const fonction = cellVal(ws, r, 2) || '';
-      const partsRaw = cellVal(ws, r, 3);
+      const fonction = cellVal(ws, r, col.fonction) || '';
+      const partsRaw = cellVal(ws, r, col.parts);
       const parts = (partsRaw!==undefined && partsRaw!==null && partsRaw!=='') ? Number(partsRaw) : 1;
-      const categorie = cellVal(ws, r, 4) || '';
-      const salaireBase = Number(cellVal(ws, r, 5))||0;
-      const sursalaire = Number(cellVal(ws, r, 6))||0;
-      const congesPayes = Number(cellVal(ws, r, 8))||0;
-      const indemJ = Number(cellVal(ws, r, 10))||0;
-      const indemK = Number(cellVal(ws, r, 11))||0;
-      const ipresRCret = Number(cellVal(ws, r, 16))||0;
-      const ipm = Number(cellVal(ws, r, 19))||0;
+      const categorie = cellVal(ws, r, col.categorie) || '';
+      const salaireBase = Number(cellVal(ws, r, col.salaireBase))||0;
+      const sursalaire = Number(cellVal(ws, r, col.sursalaire))||0;
+      const congesPayes = Number(cellVal(ws, r, col.congesPayes))||0;
+      const indemJ = Number(cellVal(ws, r, col.indemniteTel))||0;
+      const indemK = Number(cellVal(ws, r, col.indemnitePeag))||0;
+      const ipresRCret = Number(cellVal(ws, r, col.ipresRC))||0;
+      const ipm = Number(cellVal(ws, r, col.ipm))||0;
 
       if(!employeesByName[fullName]){
         const words = fullName.split(' ').filter(Boolean);
@@ -789,7 +829,9 @@ async function importVRSRecapFromXlsx(arrayBuffer, companyName){
       });
       found++;
     }
-    diagnostic.push(sheetName+' (mois '+(mi+1)+') : plage='+(ws['!ref']||'?')+', en-tête ligne '+headerRow+' (type='+(typeof headerRow)+'), '+found+' trouvé(s). Scan: '+scanLog.join(' | '));
+    const colNames = ['nom','fonction','parts','categorie','salaireBase','sursalaire','congesPayes','indemniteTel','indemnitePeag','ipresRC','ipm'];
+    const detected = colNames.map(k => k+'='+(cm[k]?('col.'+XLSX.utils.encode_col(cm[k]-1)):'(repli défaut)')).join(', ');
+    diagnostic.push(sheetName+' (mois '+(mi+1)+') : en-tête ligne '+headerRow+', '+found+' salarié(s) lu(s). Colonnes détectées : '+detected);
   });
   const salaries = Object.values(employeesByName);
   const entreprise = Object.assign({}, DEFAULT_ENTREPRISE, {raisonSociale: companyName || 'Entreprise importée', annee: annee || new Date().getFullYear()});
