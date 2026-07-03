@@ -224,7 +224,7 @@ const DEFAULT_PARAMS = {
 const DEFAULT_ENTREPRISE = { raisonSociale:'', adresse:'', telephone:'', fax:'', ninea:'', convention:'COMMERCE', annee:new Date().getFullYear() };
 
 function emptySaisie(){
-  return { salaireBase:0, sursalaire:0, heuresSup:0, autreGain:0, autresIndemnites:0, logement:0, nourriture:0, congesPayes:0,
+  return { salaireBase:0, sursalaire:0, heuresSup:0, autreGain:0, autresIndemnites:0, logement:0, nourriture:0, congesPayes:0, primeExceptionnelle:0,
            retenueIPM:0, retenueTabaski:0, retenuePrets:0, retenueAvanceQuinzaine:0, autreRetenue:0,
            primeTransport:0, autresIndemnitesNonSoumises:0 };
 }
@@ -334,7 +334,7 @@ function calcBulletin(salarie, saisie, arrondiPrecedent, params, moisIdx, annee)
   const gains = {
     salaireBase:num(s.salaireBase), sursalaire:num(s.sursalaire), heuresSup:num(s.heuresSup),
     autreGain:num(s.autreGain), primeAnciennete, autresIndemnites:num(s.autresIndemnites),
-    logement:num(s.logement), nourriture:num(s.nourriture), congesPayes:num(s.congesPayes)
+    logement:num(s.logement), nourriture:num(s.nourriture), congesPayes:num(s.congesPayes), primeExceptionnelle:num(s.primeExceptionnelle)
   };
   const brut = Object.values(gains).reduce((a,b)=>a+b,0);
 
@@ -402,7 +402,7 @@ const SEED_DATA = JSON.parse(`{"entreprise": {"raisonSociale": "PHARMACIE SICAP-
 const GOOGLE_CLIENT_ID = '958454018446-5648gceb87vlpf44vpq48st8mfs77raf.apps.googleusercontent.com';
 const GOOGLE_SCOPES = 'https://www.googleapis.com/auth/drive.appdata https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile';
 
-const state = { googleUser:null, accessToken:null, companyId:null, companies:[], entreprise:DEFAULT_ENTREPRISE, params:DEFAULT_PARAMS, salaries:[], saisies:{}, arrondisInit:{}, tab:'dashboard', moisIdx:0, salarieSel:null, loading:true, modal:null, authScreen:'signin', authError:'' };
+const state = { googleUser:null, accessToken:null, companyId:null, companies:[], entreprise:DEFAULT_ENTREPRISE, params:DEFAULT_PARAMS, salaries:[], saisies:{}, arrondisInit:{}, activityLog:[], tab:'dashboard', moisIdx:0, salarieSel:null, salarieFilter:'', loading:true, modal:null, authScreen:'signin', authError:'' };
 
 /* ---- Chargement de Google Identity Services ---- */
 let _gisLoadPromise = null;
@@ -548,8 +548,10 @@ function openCompanyWithData(id, blob){
   state.salaries = blob?.salaries || [];
   state.saisies = blob?.saisies || {};
   state.arrondisInit = blob?.arrondisInit || {};
+  state.activityLog = blob?.activityLog || [];
   state.tab = 'dashboard';
   state.moisIdx = 0;
+  state.salarieFilter = '';
   state.salarieSel = state.salaries.length ? state.salaries[0].id : null;
   render();
 }
@@ -573,8 +575,17 @@ async function deleteCompany(id){
 }
 async function save(key, value){
   if(!state.companyId) return;
-  const blob = { entreprise: state.entreprise, params: state.params, salaries: state.salaries, saisies: state.saisies, arrondisInit: state.arrondisInit };
+  const blob = { entreprise: state.entreprise, params: state.params, salaries: state.salaries, saisies: state.saisies, arrondisInit: state.arrondisInit, activityLog: state.activityLog };
   await driveStorage.set('company_'+state.companyId, blob);
+}
+function logActivity(description){
+  state.activityLog.unshift({
+    date: new Date().toISOString(),
+    user: state.googleUser?.email || 'inconnu',
+    description
+  });
+  if(state.activityLog.length > 300) state.activityLog.length = 300; // conserve les 300 dernières actions
+  save('activityLog', state.activityLog);
 }
 function saisieKey(salId, moisIdx){ return salId+'__'+moisIdx; }
 function getSaisie(salId, moisIdx){ return state.saisies[saisieKey(salId,moisIdx)] || emptySaisie(); }
@@ -929,6 +940,46 @@ function navBtn(tab,n,label){
 }
 
 /* ---- Dashboard ---- */
+function parseFRDate(str){
+  if(!str || typeof str!=='string') return null;
+  const parts = str.split('/');
+  if(parts.length!==3) return null;
+  const j=parseInt(parts[0],10), mo=parseInt(parts[1],10); let a=parseInt(parts[2],10);
+  if(!j||!mo||!a) return null;
+  if(a<100) a+=2000;
+  const d = new Date(a,mo-1,j);
+  return isNaN(d.getTime()) ? null : d;
+}
+function computeReminders(moisIdx, annee){
+  const reminders = [];
+  const refStart = new Date(annee, moisIdx, 1);
+  const refEnd = new Date(annee, moisIdx+1, 0);
+  const soonWindow = new Date(refEnd); soonWindow.setDate(soonWindow.getDate()+15); // + 15 jours après la fin du mois affiché
+  state.salaries.forEach(s=>{
+    // Fin de période d'essai
+    const fpe = parseFRDate(s.finPeriodeEssai);
+    if(fpe && fpe >= refStart && fpe <= soonWindow){
+      reminders.push({type:'essai', salarie:s, date:s.finPeriodeEssai, texte:'Fin de période d\'essai de '+s.nom+' '+s.prenom+' le '+s.finPeriodeEssai});
+    }
+    // Echeance CDD
+    if((s.typeContrat==='CDD') ){
+      const ds = parseFRDate(s.dateSortie);
+      if(ds && ds >= refStart && ds <= soonWindow){
+        reminders.push({type:'cdd', salarie:s, date:s.dateSortie, texte:'Échéance de CDD de '+s.nom+' '+s.prenom+' le '+s.dateSortie});
+      }
+    }
+    // Anniversaire d'anciennete changeant le taux (dans le mois affiche)
+    const de = parseFRDate(s.dateEntree);
+    if(de && de.getMonth()===moisIdx){
+      const tAvant = calcTauxAnciennete(s.dateEntree, moisIdx-1<0?11:moisIdx-1, moisIdx-1<0?annee-1:annee);
+      const tApres = calcTauxAnciennete(s.dateEntree, moisIdx, annee);
+      if(tApres !== tAvant){
+        reminders.push({type:'anciennete', salarie:s, date:s.dateEntree, texte:'Anniversaire d\'embauche de '+s.nom+' '+s.prenom+' ce mois — taux d\'ancienneté passe à '+(Math.round(tApres*10000)/100)+'%'});
+      }
+    }
+  });
+  return reminders;
+}
 function renderDashboard(main){
   const m = state.moisIdx;
   let masseBrute=0, masseNet=0, masseIR=0, masseCoutEmployeur=0;
@@ -946,6 +997,14 @@ function renderDashboard(main){
     kpi(CFA(masseNet),'Net à payer (mois)'),
     kpi(CFA(masseCoutEmployeur),'Coût total employeur')
   ));
+  const reminders = computeReminders(m, state.entreprise.annee);
+  if(reminders.length){
+    main.appendChild(el('div',{class:'card', style:'border-color:var(--gold)'}, el('h3',{},'⚠ À ne pas oublier ce mois-ci'),
+      el('div',{}, reminders.map(r=> el('div',{style:'padding:7px 0;border-bottom:1px solid var(--paper-dim);font-size:13px'},
+        el('span',{class:'badge-warn', style:'margin-right:8px'}, r.type==='essai'?'Essai':r.type==='cdd'?'CDD':'Ancienneté'), r.texte
+      )))
+    ));
+  }
   const card = el('div',{class:'card'}, el('h3',{},'Salaires du mois — '+MOIS_LABEL[m]));
   if(!state.salaries.length){
     card.appendChild(el('div',{class:'empty'}, el('h3',{},'Aucun salarié'), el('div',{},'Ajoutez vos salariés dans l\'onglet « Salariés » pour commencer.')));
@@ -986,9 +1045,7 @@ function ensureXLSXLib(){
   });
   return _xlsxLibPromise;
 }
-async function exportEcrituresComptables(moisIdx, t, annee){
-  try{ await ensureXLSXLib(); } catch(e){ alert(e.message); return; }
-  const libelleMois = MOIS_LABEL[moisIdx] + ' ' + (annee||'');
+function buildJournalLignes(t, libelleMois){
   const r2 = n => Math.round(n||0);
   const lignes = [
     { compte:661100, libelle:'Salaires bruts du personnel — '+libelleMois, debit:r2(t.brut), credit:0 },
@@ -1008,7 +1065,6 @@ async function exportEcrituresComptables(moisIdx, t, annee){
     { compte:428900, libelle:'Autres retenues sur salaires (avances, prêts, Tabaski...) — '+libelleMois, debit:0, credit:r2(t.autresRetenues) },
     { compte:422000, libelle:'Rémunérations dues au personnel (net à payer) — '+libelleMois, debit:0, credit:r2(t.net) },
   ].filter(l => l.debit!==0 || l.credit!==0);
-
   let totalDebit = lignes.reduce((a,l)=>a+l.debit,0);
   let totalCredit = lignes.reduce((a,l)=>a+l.credit,0);
   const ecart = totalCredit - totalDebit;
@@ -1017,7 +1073,12 @@ async function exportEcrituresComptables(moisIdx, t, annee){
     if(ecart > 0){ lignes.push({compte:658000, libelle:'Écart d\'arrondi — '+libelleMois, debit:ecart, credit:0}); totalDebit += ecart; }
     else { lignes.push({compte:758000, libelle:'Écart d\'arrondi — '+libelleMois, debit:0, credit:-ecart}); totalCredit += -ecart; }
   }
-
+  return {lignes, totalDebit, totalCredit};
+}
+async function exportEcrituresComptables(moisIdx, t, annee){
+  try{ await ensureXLSXLib(); } catch(e){ alert(e.message); return; }
+  const libelleMois = MOIS_LABEL[moisIdx] + ' ' + (annee||'');
+  const {lignes, totalDebit, totalCredit} = buildJournalLignes(t, libelleMois);
   const rows = [
     ['JOURNALISATION SALAIRE — '+libelleMois],
     [],
@@ -1033,6 +1094,33 @@ async function exportEcrituresComptables(moisIdx, t, annee){
   XLSX.writeFile(wb, 'Journal_paie_'+MOIS_LABEL[moisIdx]+'_'+(annee||'')+'.xlsx');
   if(Math.abs(totalDebit-totalCredit) > 1){
     alert('Attention : ce journal ne s\'équilibre pas (écart de '+Math.round(Math.abs(totalDebit-totalCredit))+' F, largement supérieur à un simple arrondi). Vérifiez les saisies du mois (retenues ou indemnités inhabituelles).');
+  }
+}
+async function exportEcrituresComptablesAnnuel(totauxMois, annee){
+  try{ await ensureXLSXLib(); } catch(e){ alert(e.message); return; }
+  const wb = XLSX.utils.book_new();
+  let anomalies = [];
+  totauxMois.forEach((t,m)=>{
+    const libelleMois = MOIS_LABEL[m] + ' ' + (annee||'');
+    const {lignes, totalDebit, totalCredit} = buildJournalLignes(t, libelleMois);
+    if(!lignes.length) return; // mois sans aucune donnée saisie -> onglet ignoré
+    const rows = [
+      ['JOURNALISATION SALAIRE — '+libelleMois],
+      [],
+      ['Compte','Libellé','Débit','Crédit'],
+      ...lignes.map(l=>[l.compte, l.libelle, l.debit||'', l.credit||'']),
+      [],
+      ['','Total', totalDebit, totalCredit]
+    ];
+    if(Math.abs(totalDebit-totalCredit) > 1) anomalies.push(MOIS_LABEL[m]);
+    const ws = XLSX.utils.aoa_to_sheet(rows);
+    ws['!cols'] = [{wch:10},{wch:55},{wch:14},{wch:14}];
+    XLSX.utils.book_append_sheet(wb, ws, MOIS_LABEL[m].slice(0,28));
+  });
+  if(!wb.SheetNames.length){ alert('Aucune donnée de paie saisie sur l\'année — rien à générer.'); return; }
+  XLSX.writeFile(wb, 'Journal_paie_annuel_'+(annee||'')+'.xlsx');
+  if(anomalies.length){
+    alert('Attention : les mois suivants ne s\'équilibrent pas parfaitement : '+anomalies.join(', ')+'. Vérifiez les saisies correspondantes.');
   }
 }
 function salarieToXlsxRow(s, idx){
@@ -1110,9 +1198,19 @@ function renderSalaries(main){
   if(!state.salaries.length){
     card.appendChild(el('div',{class:'empty'}, el('h3',{},'Aucun salarié pour l\'instant'), el('div',{},'Importez votre fichier ou cliquez sur « Ajouter un salarié » pour créer votre premier dossier.')));
   } else {
+    const searchInput = el('input',{type:'text', placeholder:'Rechercher un salarié (nom, prénom, qualification...)', value: state.salarieFilter});
+    searchInput.addEventListener('input', e=>{ state.salarieFilter = e.target.value; render(); });
+    card.appendChild(el('div',{class:'field', style:'max-width:360px;margin-bottom:14px'}, searchInput));
+    const q = normalizeHeader(state.salarieFilter||'');
+    const filtered = q ? state.salaries.filter(s=> normalizeHeader(s.nom+' '+s.prenom+' '+(s.qualification||'')+' '+(s.categorie||'')).includes(q)) : state.salaries;
+    if(!filtered.length){
+      card.appendChild(el('div',{class:'empty'}, 'Aucun résultat pour « '+state.salarieFilter+' ».'));
+    } else {
     card.appendChild(el('table',{},
       el('thead',{}, el('tr',{}, el('th',{},'N°'), el('th',{},'Nom & prénom'), el('th',{},'Qualification'), el('th',{},'Catégorie'), el('th',{},'Sit. familiale'), el('th',{},'Entrée'), el('th',{},'IPRES RC'), el('th',{},''))),
-      el('tbody',{}, state.salaries.map((s,i)=> el('tr',{},
+      el('tbody',{}, filtered.map((s)=> {
+        const i = state.salaries.indexOf(s);
+        return el('tr',{},
         el('td',{class:'mono'}, ''+(i+1)),
         el('td',{}, el('b',{}, s.nom+' '+s.prenom)),
         el('td',{}, s.qualification||'—'),
@@ -1121,24 +1219,87 @@ function renderSalaries(main){
         el('td',{}, s.dateEntree||'—'),
         el('td',{}, el('span',{class:'tag'}, s.ipresRC||'NON')),
         el('td',{style:'text-align:right;white-space:nowrap'},
+          el('button',{class:'btn secondary', style:'margin-right:6px', onClick:()=>openDocumentModal(s)}, 'Documents'),
           el('button',{class:'btn secondary', style:'margin-right:6px', onClick:()=>openSalarieModal(s)}, 'Modifier'),
           el('button',{class:'btn danger', onClick:()=>{ if(confirm('Supprimer '+s.nom+' '+s.prenom+' ? Cette action supprime aussi ses saisies mensuelles.')) deleteSalarie(s.id); }}, 'Supprimer')
         )
-      )))
+      );})
+      )
     ));
+    }
   }
   main.appendChild(card);
 }
+function todayFR(){
+  const d = new Date();
+  return String(d.getDate()).padStart(2,'0')+'/'+String(d.getMonth()+1).padStart(2,'0')+'/'+d.getFullYear();
+}
+function renderLetterDoc(titre, paragraphes, entreprise){
+  return el('div',{class:'bulletin', id:'print-area', style:'padding:40px 50px;max-width:720px;margin:0 auto'},
+    el('div',{style:'text-align:center;margin-bottom:30px'},
+      el('div',{style:"font-family:'Fraunces',serif;font-weight:700;font-size:20px;color:var(--pine-dark)"}, entreprise.raisonSociale||'—'),
+      el('div',{style:'font-size:12px;color:var(--ink-soft);margin-top:2px'}, entreprise.adresse||'')
+    ),
+    el('h2',{style:'text-align:center;text-transform:uppercase;letter-spacing:.05em;font-size:17px;margin-bottom:26px'}, titre),
+    el('div',{style:'font-size:14px;line-height:2;color:var(--ink)'}, paragraphes.map(p=> el('p',{style:'margin-bottom:16px'}, p))),
+    el('div',{style:'margin-top:50px;text-align:right;font-size:13px'},
+      el('div',{}, 'Fait à '+(entreprise.adresse? entreprise.adresse.split(',')[0] : 'Dakar')+', le '+todayFR()),
+      el('div',{style:'margin-top:50px'}, 'Cachet et signature de l\'employeur')
+    )
+  );
+}
+function openDocumentModal(s){
+  state.modal = () => {
+    const ent = state.entreprise;
+    const overlay = el('div',{class:'modal-overlay no-print', onClick:(e)=>{ if(e.target===overlay){ state.modal=null; render(); } }});
+    const contentHolder = el('div',{});
+    const showAttestation = ()=>{
+      contentHolder.innerHTML='';
+      const p = [
+        'Je soussigné(e), représentant '+(ent.raisonSociale||'l\'entreprise')+', certifie que '+s.nom+' '+s.prenom+', '+(s.sexe==='F'?'née':'né')+' le '+(s.dateNaissance||'—')+(s.lieuNaissance?(' à '+s.lieuNaissance):'')+', est employé(e) au sein de notre entreprise en qualité de '+(s.qualification||'—')+', depuis le '+(s.dateEntree||'—')+', sous contrat de type '+(s.typeContrat||'CDI')+'.',
+        'Cette attestation est délivrée à l\'intéressé(e) pour servir et valoir ce que de droit.'
+      ];
+      contentHolder.appendChild(renderLetterDoc('Attestation de travail', p, ent));
+      contentHolder.appendChild(el('div',{class:'btn-row no-print', style:'justify-content:center;margin-top:16px'}, el('button',{class:'btn gold', onClick:()=>window.print()}, 'Imprimer / Exporter en PDF')));
+    };
+    const showCertificat = ()=>{
+      contentHolder.innerHTML='';
+      const p = [
+        'Je soussigné(e), représentant '+(ent.raisonSociale||'l\'entreprise')+', certifie que '+s.nom+' '+s.prenom+' a été employé(e) au sein de notre entreprise du '+(s.dateEntree||'—')+' au '+(s.dateSortie||todayFR())+', en qualité de '+(s.qualification||'—')+'.',
+        (s.sexe==='F'?'Elle':'Il')+' nous quitte ce jour libre de tout engagement.',
+        'Ce certificat est délivré à l\'intéressé(e) pour servir et valoir ce que de droit.'
+      ];
+      contentHolder.appendChild(renderLetterDoc('Certificat de travail', p, ent));
+      contentHolder.appendChild(el('div',{class:'btn-row no-print', style:'justify-content:center;margin-top:16px'}, el('button',{class:'btn gold', onClick:()=>window.print()}, 'Imprimer / Exporter en PDF')));
+    };
+    const modal = el('div',{class:'modal no-print', style:'max-width:820px'},
+      el('h2',{}, 'Documents — '+s.nom+' '+s.prenom),
+      el('div',{class:'btn-row', style:'margin-bottom:16px'},
+        el('button',{class:'btn secondary', onClick:showAttestation}, 'Attestation de travail'),
+        el('button',{class:'btn secondary', onClick:showCertificat}, 'Certificat de travail'),
+        el('button',{class:'btn secondary', onClick:()=>{ state.modal=null; render(); }}, 'Fermer')
+      ),
+      contentHolder
+    );
+    overlay.appendChild(modal);
+    showAttestation();
+    return overlay;
+  };
+  render();
+}
 function deleteSalarie(id){
+  const s = state.salaries.find(x=>x.id===id);
   state.salaries = state.salaries.filter(s=>s.id!==id);
   Object.keys(state.saisies).forEach(k=>{ if(k.startsWith(id+'__')) delete state.saisies[k]; });
   delete state.arrondisInit[id];
   save('salaries', state.salaries); save('saisies', state.saisies); save('arrondisInit', state.arrondisInit);
+  if(s) logActivity('Suppression du salarié '+s.nom+' '+s.prenom);
   if(state.salarieSel===id) state.salarieSel = state.salaries[0]?.id || null;
   render();
 }
 function openSalarieModal(existing){
-  const s = existing ? Object.assign({},existing) : { id:uid(), nom:'', prenom:'', dateNaissance:'', lieuNaissance:'', dateEntree:'', dateSortie:'', categorie:'', situationFamiliale:'Célibataire', qualification:'', sexe:'F', nationalite:'S', nbEnfants:0, ipresRC:'NON', congesAcquis:0 };
+  const s = existing ? Object.assign({},existing) : { id:uid(), nom:'', prenom:'', dateNaissance:'', lieuNaissance:'', dateEntree:'', dateSortie:'', categorie:'', situationFamiliale:'Célibataire', qualification:'', sexe:'F', nationalite:'S', nbEnfants:0, ipresRC:'NON', congesAcquis:0, typeContrat:'CDI', finPeriodeEssai:'', congesPris:[] };
+  if(!s.congesPris) s.congesPris = [];
   state.modal = () => {
     const f = (key,lbl,type='text',opts=null)=>{
       const wrap = el('div',{class:'field'}, label(lbl));
@@ -1149,11 +1310,21 @@ function openSalarieModal(existing){
       wrap.appendChild(input); return wrap;
     };
     const overlay = el('div',{class:'modal-overlay', onClick:(e)=>{ if(e.target===overlay){ state.modal=null; render(); } }});
+    const joursPris = (s.congesPris||[]).reduce((a,c)=>a+(Number(c.jours)||0),0);
+    const congesRows = el('div',{}, (s.congesPris||[]).map((c,i)=> el('div',{class:'grid grid-3', style:'margin-bottom:6px;align-items:end'},
+      (()=>{ const w=el('div',{class:'field'},label(i===0?'Du':''),el('input',{type:'text',value:c.debut,placeholder:'jj/mm/aaaa'})); w.querySelector('input').addEventListener('input',e=>c.debut=e.target.value); return w; })(),
+      (()=>{ const w=el('div',{class:'field'},label(i===0?'Au':''),el('input',{type:'text',value:c.fin,placeholder:'jj/mm/aaaa'})); w.querySelector('input').addEventListener('input',e=>c.fin=e.target.value); return w; })(),
+      el('div',{style:'display:flex;gap:6px;align-items:end'},
+        (()=>{ const w=el('div',{class:'field',style:'flex:1'},label(i===0?'Jours':''),el('input',{type:'number',value:c.jours})); w.querySelector('input').addEventListener('input',e=>c.jours=parseFloat(e.target.value||0)); return w; })(),
+        el('button',{class:'btn danger', style:'padding:8px 10px', onClick:()=>{ s.congesPris.splice(i,1); state.modal=null; render(); openSalarieModal(s); }}, '✕')
+      )
+    )));
     const modal = el('div',{class:'modal'},
       el('h2',{}, existing? 'Modifier le salarié' : 'Nouveau salarié'),
       el('div',{class:'grid grid-2'}, f('nom','Nom'), f('prenom','Prénom')),
       el('div',{class:'grid grid-3', style:'margin-top:10px'}, f('dateNaissance','Date de naissance (jj/mm/aaaa)'), f('lieuNaissance','Lieu de naissance'), f('sexe','Sexe',null,['F','M'])),
       el('div',{class:'grid grid-3', style:'margin-top:10px'}, f('dateEntree','Date d\'entrée (jj/mm/aaaa)'), f('dateSortie','Date de sortie'), f('nationalite','Nationalité',null,['S','E'])),
+      el('div',{class:'grid grid-3', style:'margin-top:10px'}, f('typeContrat','Type de contrat',null,['CDI','CDD','Stage','Essai']), f('finPeriodeEssai','Fin de période d\'essai (jj/mm/aaaa)'), null),
       el('div',{class:'grid grid-2', style:'margin-top:10px'}, f('qualification','Qualification / poste'), f('categorie','Catégorie (convention collective)')),
       el('div',{class:'grid grid-2', style:'margin-top:10px'}, f('situationFamiliale','Situation familiale',null,['Célibataire','Marié','Mariée','Divorcé(e)','Veuf/Veuve']), f('congesAcquis','Solde congés payés acquis (F CFA)','number')),
       el('div',{class:'divider'}),
@@ -1172,12 +1343,18 @@ function openSalarieModal(existing){
           el('button',{class:s.ipresRC==='OUI'?'on':'', onClick:()=>{s.ipresRC='OUI'; state.modal=null; render(); openSalarieModal(s);}}, 'Oui'),
           el('button',{class:s.ipresRC==='NON'?'on':'', onClick:()=>{s.ipresRC='NON'; state.modal=null; render(); openSalarieModal(s);}}, 'Non')
         )),
+      el('div',{class:'divider'}),
+      el('h3',{style:'font-size:13px;margin-bottom:8px'}, 'Congés pris'),
+      el('div',{class:'help', style:'margin-top:-2px;margin-bottom:8px'}, 'Total pris : '+joursPris+' jour(s). Solde acquis renseigné plus haut : '+CFA(s.congesAcquis||0)+' (en F CFA, pas en jours — usage historique de ce champ).'),
+      congesRows,
+      el('button',{class:'btn secondary', style:'margin-bottom:10px', onClick:()=>{ s.congesPris.push({debut:'',fin:'',jours:0}); state.modal=null; render(); openSalarieModal(s); }}, '+ Ajouter une période de congé'),
       el('div',{class:'btn-row'},
         el('button',{class:'btn gold', onClick:()=>{
           if(!s.nom || !s.prenom){ alert('Le nom et le prénom sont obligatoires.'); return; }
           const idx = state.salaries.findIndex(x=>x.id===s.id);
           if(idx>=0) state.salaries[idx]=s; else state.salaries.push(s);
           save('salaries', state.salaries);
+          logActivity((existing?'Modification':'Création')+' du salarié '+s.nom+' '+s.prenom);
           state.salarieSel = s.id;
           state.modal=null; render();
         }}, existing?'Enregistrer les modifications':'Créer le salarié'),
@@ -1254,6 +1431,7 @@ function renderSaisie(main){
   form.appendChild(nf('logement','Logement'));
   form.appendChild(nf('nourriture','Nourriture'));
   form.appendChild(nf('congesPayes','Congés payés (solde de tout compte)'));
+  form.appendChild(nf('primeExceptionnelle','Prime exceptionnelle / 13e mois'));
   form.appendChild(el('div',{class:'section-lbl',style:'margin:12px 0 6px -22px;padding-left:22px;width:calc(100% + 44px)'},'Retenues diverses (saisies)'));
   form.appendChild(nf('retenueIPM','Retenue IPM'));
   form.appendChild(nf('retenueTabaski','Avance Tabaski'));
@@ -1321,6 +1499,7 @@ function renderBulletinOnly(salarie, saisieRaw, arrondiPrec, moisIdx){
     ledRow('009','Logement',null,null,b.gains.logement),
     ledRow('010','Nourriture',null,null,b.gains.nourriture),
     ledRow('011','Congés payés',null,null,b.gains.congesPayes),
+    ledRow('012','Prime exceptionnelle / 13e mois',null,null,b.gains.primeExceptionnelle),
     ledRow('013','SALAIRE BRUT',null,null,b.brut,null,null,null,{total:true}),
     ledRow('014','IPRES RG', baseRG, p.ipresRG.salarial, null, b.retenues.ipresRG, p.ipresRG.patronal, b.patronales.ipresRG),
     ledRow('015','IPRES RC', baseRC, p.ipresRC.salarial, null, b.retenues.ipresRC, p.ipresRC.patronal, b.patronales.ipresRC),
@@ -1459,6 +1638,28 @@ function renderRecap(main){
       }))
     ))
   ));
+
+  const augmentations = [];
+  parEmploye.forEach(({s,annee})=>{
+    for(let m=1;m<12;m++){
+      const avant = annee[m-1].gains.salaireBase, apres = annee[m].gains.salaireBase;
+      if(avant>0 && apres>avant){
+        augmentations.push({salarie:s.nom+' '+s.prenom, mois:MOIS_LABEL[m], avant, apres, diff:apres-avant, pct:Math.round((apres-avant)/avant*1000)/10});
+      }
+    }
+  });
+  main.appendChild(el('div',{class:'card'}, el('h3',{},'Historique des augmentations de salaire de base'),
+    el('div',{class:'help', style:'margin-top:-8px;margin-bottom:12px'}, 'Détecté automatiquement en comparant le salaire de base saisi d\'un mois à l\'autre.'),
+    augmentations.length ? el('table',{class:'recap-table'},
+      el('thead',{}, el('tr',{}, el('th',{},'Salarié'), el('th',{},'Mois'), th_num('Ancien salaire'), th_num('Nouveau salaire'), th_num('Variation'))),
+      el('tbody',{}, augmentations.map(a=> el('tr',{}, el('td',{},a.salarie), el('td',{},a.mois), td_num(CFA(a.avant)), td_num(CFA(a.apres)), td_num(el('b',{},'+'+CFA(a.diff)+' ('+a.pct+'%)')))))
+    ) : el('div',{class:'empty'}, 'Aucune augmentation détectée cette année.')
+  ));
+
+  main.appendChild(el('div',{class:'card'}, el('h3',{},'Journal comptable annuel (SAGE)'),
+    el('div',{class:'help', style:'margin-top:-8px;margin-bottom:12px'}, 'Génère un seul fichier Excel avec un onglet par mois (janvier à décembre), écritures débit/crédit prêtes à importer.'),
+    el('button',{class:'btn gold', onClick:()=>exportEcrituresComptablesAnnuel(totauxMois, state.entreprise.annee)}, '⇩ Générer le journal annuel complet (.xlsx)')
+  ));
 }
 
 /* ---- Paramètres ---- */
@@ -1480,6 +1681,37 @@ function renderParams(main){
   entCard.appendChild(el('div',{class:'grid grid-2',style:'margin-top:10px'}, efield('adresse','Adresse'), efield('convention','Convention collective')));
   entCard.appendChild(el('div',{class:'grid grid-3',style:'margin-top:10px'}, efield('telephone','Téléphone'), efield('fax','Fax'), efield('ninea','NINEA')));
   main.appendChild(entCard);
+
+  const backupCard = el('div',{class:'card'}, el('h3',{},'Sauvegarde'),
+    el('div',{class:'help', style:'margin-top:-6px;margin-bottom:12px'}, 'Télécharge une copie complète de cette entreprise (salariés, saisies, paramètres) au format .json — à garder de côté avant toute manipulation importante, ou pour la recréer via « Importer une sauvegarde » sur l\'écran d\'accueil.'),
+    el('button',{class:'btn secondary', onClick:()=>{
+      const data = { entreprise: state.entreprise, params: state.params, salaries: state.salaries, saisies: state.saisies, arrondisInit: state.arrondisInit };
+      const blob = new Blob([JSON.stringify(data, null, 1)], {type:'application/json'});
+      const url = URL.createObjectURL(blob);
+      const a = el('a',{href:url, download:'sauvegarde_'+(state.entreprise.raisonSociale||'entreprise').replace(/[^a-z0-9]+/gi,'_')+'_'+todayFR().replace(/\//g,'-')+'.json'});
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(()=>URL.revokeObjectURL(url), 2000);
+    }}, '⇩ Exporter une sauvegarde (.json)')
+  );
+  main.appendChild(backupCard);
+
+  const logCard = el('div',{class:'card'}, el('h3',{},'Journal d\'activité'),
+    el('div',{class:'help', style:'margin-top:-6px;margin-bottom:12px'}, 'Historique des créations, modifications et suppressions de salariés sur cette entreprise (300 dernières actions).')
+  );
+  if(!state.activityLog || !state.activityLog.length){
+    logCard.appendChild(el('div',{class:'empty'}, 'Aucune action enregistrée pour l\'instant.'));
+  } else {
+    logCard.appendChild(el('table',{},
+      el('thead',{}, el('tr',{}, el('th',{},'Date'), el('th',{},'Utilisateur'), el('th',{},'Action'))),
+      el('tbody',{}, state.activityLog.slice(0,50).map(a=> el('tr',{},
+        el('td',{class:'mono', style:'white-space:nowrap;font-size:11.5px'}, new Date(a.date).toLocaleString('fr-FR')),
+        el('td',{style:'font-size:12px'}, a.user),
+        el('td',{}, a.description)
+      )))
+    ));
+    if(state.activityLog.length>50) logCard.appendChild(el('div',{class:'help', style:'margin-top:10px'}, '+ '+(state.activityLog.length-50)+' action(s) plus ancienne(s) non affichée(s).'));
+  }
+  main.appendChild(logCard);
 
   const companyMeta = state.companies.find(c=>c.id===state.companyId);
   if(companyMeta){
@@ -1518,7 +1750,7 @@ function renderParams(main){
   main.appendChild(el('div',{class:'card'},
     el('h3',{},'Barème officiel IR & TRIMF (DGID)'),
     el('div',{class:'help',style:'margin-top:-4px'},
-      'L\'impôt sur le revenu et la TRIMF sont désormais lus directement dans le « Barème Mensuel des Retenues à la Source sur Salaires » (DGID, 2013) que vous avez fourni : '+BAREME_IR.length+' paliers de salaire brut, de '+CFA(BAREME_IR_MIN)+' à '+CFA(BAREME_IR_MAX)+', pour les tranches de 1 à 5 parts. Ce barème remplace l\'ancien calcul par formule/tranches (qui restait utilisé uniquement en secours : brut hors barème, ou nombre de parts non standard comme 0 part).')
+      'L\'impôt sur le revenu et la TRIMF sont désormais lus directement dans le « Barème Mensuel des Retenues à la Source sur Salaires » (DGID, 2013) que vous avez fourni : '+(BAREME_IR?BAREME_IR.length:'…')+' paliers de salaire brut, de '+CFA(BAREME_IR_MIN)+' à '+CFA(BAREME_IR_MAX)+', pour les tranches de 1 à 5 parts. Ce barème remplace l\'ancien calcul par formule/tranches (qui restait utilisé uniquement en secours : brut hors barème, ou nombre de parts non standard comme 0 part).')
   ));
 
   const trimfCard = el('div',{class:'card'}, el('h3',{},'Barème TRIMF de secours (hors plage du barème officiel)'));
