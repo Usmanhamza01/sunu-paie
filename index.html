@@ -984,18 +984,21 @@ function renderDashboard(main){
   const m = state.moisIdx;
   let masseBrute=0, masseNet=0, masseIR=0, masseCoutEmployeur=0;
   state.salaries.forEach(s=>{
-    const b = calcBulletin(s, getSaisie(s.id,m), computeArrondiPrecedent(s,m), state.params, m, state.entreprise.annee);
-    masseBrute += b.brut; masseNet += b.netAPayer; masseIR += b.retenues.ir; masseCoutEmployeur += b.coutTotalEmployeur;
+    const annee = anneeDeCalcul(s);
+    for(let i=0;i<=m;i++){
+      const b = annee[i];
+      masseBrute += b.brut; masseNet += b.netAPayer; masseIR += b.retenues.ir; masseCoutEmployeur += b.coutTotalEmployeur;
+    }
   });
   main.appendChild(el('div',{class:'topbar'},
-    el('div',{}, el('h1',{},'Tableau de bord'), el('div',{class:'subtitle'}, state.entreprise.raisonSociale || 'Renseignez votre entreprise dans Paramètres', ' — ', MOIS_LABEL[m], ' ', state.entreprise.annee)),
+    el('div',{}, el('h1',{},'Tableau de bord'), el('div',{class:'subtitle'}, state.entreprise.raisonSociale || 'Renseignez votre entreprise dans Paramètres', ' — Cumul de Janvier à '+MOIS_LABEL[m]+' ', state.entreprise.annee)),
     monthPicker()
   ));
   main.appendChild(el('div',{class:'kpi-row'},
     kpi(state.salaries.length,'Salariés actifs'),
-    kpi(CFA(masseBrute),'Masse salariale brute'),
-    kpi(CFA(masseNet),'Net à payer (mois)'),
-    kpi(CFA(masseCoutEmployeur),'Coût total employeur')
+    kpi(CFA(masseBrute),'Masse salariale brute (cumul)'),
+    kpi(CFA(masseNet),'Net à payer (cumul)'),
+    kpi(CFA(masseCoutEmployeur),'Coût total employeur (cumul)')
   ));
   const reminders = computeReminders(m, state.entreprise.annee);
   if(reminders.length){
@@ -1237,6 +1240,7 @@ function todayFR(){
 function renderLetterDoc(titre, paragraphes, entreprise){
   return el('div',{class:'bulletin', id:'print-area', style:'padding:40px 50px;max-width:720px;margin:0 auto'},
     el('div',{style:'text-align:center;margin-bottom:30px'},
+      entreprise.logo ? el('img',{src:entreprise.logo, style:'height:60px;max-width:160px;object-fit:contain;margin-bottom:10px'}) : null,
       el('div',{style:"font-family:'Fraunces',serif;font-weight:700;font-size:20px;color:var(--pine-dark)"}, entreprise.raisonSociale||'—'),
       el('div',{style:'font-size:12px;color:var(--ink-soft);margin-top:2px'}, entreprise.adresse||'')
     ),
@@ -1416,6 +1420,18 @@ function renderSaisie(main){
         render();
       }
     }}, '↻ Reporter '+MOIS_LABEL[m-1]));
+    form.appendChild(el('button',{class:'btn secondary', style:'width:100%;margin-bottom:14px;border-color:var(--gold);color:var(--pine-dark)', onClick:()=>{
+      const arrondiPrecPourMoisPrecedent = computeArrondiPrecedent(salarie, m-1);
+      const bMoisPrecedent = calcBulletin(salarie, getSaisie(salarie.id,m-1), arrondiPrecPourMoisPrecedent, state.params, m-1, state.entreprise.annee);
+      if(!confirm('Marquer '+MOIS_LABEL[m]+' comme mois de congé pour '+salarie.nom+' '+salarie.prenom+' ?\n\nLes gains habituels (salaire de base, sursalaire...) seront mis à 0, et le brut de '+MOIS_LABEL[m-1]+' ('+CFA(bMoisPrecedent.brut)+') sera reporté en « Congés payés ». Les retenues et cotisations se recalculeront automatiquement sur cette base.')) return;
+      const nouvelleSaisie = Object.assign(emptySaisie(), getSaisie(salarie.id,m));
+      nouvelleSaisie.salaireBase = 0; nouvelleSaisie.sursalaire = 0; nouvelleSaisie.heuresSup = 0; nouvelleSaisie.autreGain = 0;
+      nouvelleSaisie.autresIndemnites = 0; nouvelleSaisie.logement = 0; nouvelleSaisie.nourriture = 0; nouvelleSaisie.primeExceptionnelle = 0;
+      nouvelleSaisie.congesPayes = Math.round(bMoisPrecedent.brut);
+      setSaisie(salarie.id, m, nouvelleSaisie);
+      logActivity('Mois de congé activé pour '+salarie.nom+' '+salarie.prenom+' ('+MOIS_LABEL[m]+') — brut reporté : '+CFA(bMoisPrecedent.brut));
+      render();
+    }}, '🏖 Marquer '+MOIS_LABEL[m]+' comme mois de congé'));
   }
   const nf = (key,lbl)=>{
     const wr = el('div',{class:'field',style:'margin-bottom:10px'}, label(lbl), el('input',{type:'number', value:saisie[key]}));
@@ -1478,7 +1494,10 @@ function renderBulletinOnly(salarie, saisieRaw, arrondiPrec, moisIdx){
   const baseCSS = Math.min(b.brut, p.css.plafond);
   return el('div',{class:'bulletin'},
     el('div',{class:'bulletin-head'},
-      el('div',{}, el('div',{class:'ent'}, ent.raisonSociale||'Raison sociale non renseignée'), el('div',{class:'adr'}, ent.adresse||'')),
+      el('div',{style:'display:flex;align-items:center;gap:12px'},
+        ent.logo ? el('img',{src:ent.logo, style:'height:40px;max-width:90px;object-fit:contain;background:#fff;border-radius:4px;padding:3px'}) : null,
+        el('div',{}, el('div',{class:'ent'}, ent.raisonSociale||'Raison sociale non renseignée'), el('div',{class:'adr'}, ent.adresse||''))
+      ),
       el('div',{class:'titre'}, 'BULLETIN DE PAIE', el('div',{}, MOIS_LABEL[moisIdx].toUpperCase()+' '+(ent.annee||'')))
     ),
     el('div',{class:'bulletin-id'},
@@ -1562,9 +1581,21 @@ function renderBulletinsMois(main){
 }
 
 /* ---- Récapitulatif annuel ---- */
+function h3WithExport(titre, getRows){
+  const btn = el('button',{class:'btn secondary no-print', style:'padding:5px 10px;font-size:11.5px;margin-left:10px', onClick: async ()=>{
+    try{ await ensureXLSXLib(); } catch(e){ alert(e.message); return; }
+    const wb = XLSX.utils.book_new();
+    const ws = XLSX.utils.aoa_to_sheet(getRows());
+    XLSX.utils.book_append_sheet(wb, ws, 'Tableau');
+    XLSX.writeFile(wb, titre.replace(/[^a-z0-9]+/gi,'_').slice(0,50)+'.xlsx');
+  }}, '⇩ Excel');
+  return el('h3',{style:'display:flex;align-items:center'}, titre, btn);
+}
 function renderRecap(main){
   main.appendChild(el('div',{class:'topbar'}, el('div',{}, el('h1',{},'Récapitulatif annuel'), el('div',{class:'subtitle'}, 'Année '+(state.entreprise.annee||'')+' — cumuls mensuels et déclarations'))));
   if(!state.salaries.length){ main.appendChild(el('div',{class:'card'}, el('div',{class:'empty'},'Aucun salarié à récapituler.'))); return; }
+
+  const toutesLesTables = []; // {titre, rows} pour l'export global en bas de page
 
   const parEmploye = state.salaries.map(s=> ({ s, annee: anneeDeCalcul(s) }));
   const totauxMois = MOIS_LABEL.map((_,m)=>{
@@ -1587,7 +1618,13 @@ function renderRecap(main){
   });
   const totalAnnee = totauxMois.reduce((acc,x)=>{ for(const k in x) acc[k]=(acc[k]||0)+x[k]; return acc; },{});
 
-  main.appendChild(el('div',{class:'card'}, el('h3',{},'Déclaration VRS (Versement Retenue à la Source) — par mois'),
+  // --- Déclaration VRS ---
+  const titreVRS = 'Déclaration VRS (Versement Retenue à la Source) — par mois';
+  const rowsVRS = [['Mois','Salaire brut','IR','TRIMF','CFCE','VRS (total)'],
+    ...totauxMois.map((t,i)=>[MOIS_LABEL[i], t.brut, t.ir, t.trimf, t.cfce, t.ir+t.trimf+t.cfce]),
+    ['TOTAL ANNUEL', totalAnnee.brut, totalAnnee.ir, totalAnnee.trimf, totalAnnee.cfce, totalAnnee.ir+totalAnnee.trimf+totalAnnee.cfce]];
+  toutesLesTables.push({titre:titreVRS, rows:rowsVRS});
+  main.appendChild(el('div',{class:'card'}, h3WithExport(titreVRS, ()=>rowsVRS),
     el('table',{class:'recap-table'},
       el('thead',{}, el('tr',{}, el('th',{},'Mois'), th_num('Salaire brut'), th_num('IR'), th_num('TRIMF'), th_num('CFCE'), th_num('VRS (total)'))),
       el('tbody',{}, totauxMois.map((t,i)=> el('tr',{}, el('td',{}, MOIS_LABEL[i]), td_num(CFA(t.brut)), td_num(CFA(t.ir)), td_num(CFA(t.trimf)), td_num(CFA(t.cfce)), td_num(el('b',{},CFA(t.ir+t.trimf+t.cfce))))),
@@ -1611,7 +1648,13 @@ function renderRecap(main){
     })()
   ));
 
-  main.appendChild(el('div',{class:'card'}, el('h3',{},'Déclaration IPRES (retraite) — par mois'),
+  // --- Déclaration IPRES ---
+  const titreIPRES = 'Déclaration IPRES (retraite) — par mois';
+  const rowsIPRES = [['Mois','IPRES RG (salarial)','IPRES RG (patronal)','IPRES RC (salarial)','IPRES RC (patronal)'],
+    ...totauxMois.map((t,i)=>[MOIS_LABEL[i], t.ipresRG, t.ipresRGpat, t.ipresRC, t.ipresRCpat]),
+    ['TOTAL ANNUEL', totalAnnee.ipresRG, totalAnnee.ipresRGpat, totalAnnee.ipresRC, totalAnnee.ipresRCpat]];
+  toutesLesTables.push({titre:titreIPRES, rows:rowsIPRES});
+  main.appendChild(el('div',{class:'card'}, h3WithExport(titreIPRES, ()=>rowsIPRES),
     el('table',{class:'recap-table'},
       el('thead',{}, el('tr',{}, el('th',{},'Mois'), th_num('IPRES RG (salarial)'), th_num('IPRES RG (patronal)'), th_num('IPRES RC (salarial)'), th_num('IPRES RC (patronal)'))),
       el('tbody',{}, totauxMois.map((t,i)=> el('tr',{}, el('td',{}, MOIS_LABEL[i]), td_num(CFA(t.ipresRG)), td_num(CFA(t.ipresRGpat)), td_num(CFA(t.ipresRC)), td_num(CFA(t.ipresRCpat)))),
@@ -1620,7 +1663,13 @@ function renderRecap(main){
     )
   ));
 
-  main.appendChild(el('div',{class:'card'}, el('h3',{},'Déclaration CSS (allocations familiales & accidents du travail)'),
+  // --- Déclaration CSS ---
+  const titreCSS = 'Déclaration CSS (allocations familiales & accidents du travail)';
+  const rowsCSS = [['Mois','Allocation familiale','Accident du travail','Total CSS'],
+    ...totauxMois.map((t,i)=>[MOIS_LABEL[i], t.cssAF, t.cssAT, t.cssAF+t.cssAT]),
+    ['TOTAL ANNUEL', totalAnnee.cssAF, totalAnnee.cssAT, totalAnnee.cssAF+totalAnnee.cssAT]];
+  toutesLesTables.push({titre:titreCSS, rows:rowsCSS});
+  main.appendChild(el('div',{class:'card'}, h3WithExport(titreCSS, ()=>rowsCSS),
     el('table',{class:'recap-table'},
       el('thead',{}, el('tr',{}, el('th',{},'Mois'), th_num('Allocation familiale'), th_num('Accident du travail'), th_num('Total CSS'))),
       el('tbody',{}, totauxMois.map((t,i)=> el('tr',{}, el('td',{}, MOIS_LABEL[i]), td_num(CFA(t.cssAF)), td_num(CFA(t.cssAT)), td_num(el('b',{},CFA(t.cssAF+t.cssAT))))),
@@ -1629,7 +1678,15 @@ function renderRecap(main){
     )
   ));
 
-  main.appendChild(el('div',{class:'card'}, el('h3',{},'Livre de paie — salaires nets versés (par salarié, par mois)'),
+  // --- Livre de paie ---
+  const titreLivre = 'Livre de paie — salaires nets versés (par salarié, par mois)';
+  const rowsLivre = [['Salarié', ...MOIS_LABEL, 'Total annuel'],
+    ...parEmploye.map(({s,annee})=>{
+      const total = annee.reduce((a,b)=>a+b.netAPayer,0);
+      return [s.nom+' '+s.prenom, ...annee.map(b=>b.netAPayer), total];
+    })];
+  toutesLesTables.push({titre:titreLivre, rows:rowsLivre});
+  main.appendChild(el('div',{class:'card'}, h3WithExport(titreLivre, ()=>rowsLivre),
     el('div',{style:'overflow-x:auto'}, el('table',{class:'recap-table',style:'min-width:900px'},
       el('thead',{}, el('tr',{}, el('th',{},'Salarié'), MOIS_LABEL.map(l=>th_num(l.slice(0,3))), th_num('Total annuel'))),
       el('tbody',{}, parEmploye.map(({s,annee})=>{
@@ -1639,6 +1696,7 @@ function renderRecap(main){
     ))
   ));
 
+  // --- Historique des augmentations ---
   const augmentations = [];
   parEmploye.forEach(({s,annee})=>{
     for(let m=1;m<12;m++){
@@ -1648,7 +1706,11 @@ function renderRecap(main){
       }
     }
   });
-  main.appendChild(el('div',{class:'card'}, el('h3',{},'Historique des augmentations de salaire de base'),
+  const titreAugm = 'Historique des augmentations de salaire de base';
+  const rowsAugm = [['Salarié','Mois','Ancien salaire','Nouveau salaire','Variation (F)','Variation (%)'],
+    ...augmentations.map(a=>[a.salarie, a.mois, a.avant, a.apres, a.diff, a.pct])];
+  toutesLesTables.push({titre:titreAugm, rows:rowsAugm});
+  main.appendChild(el('div',{class:'card'}, h3WithExport(titreAugm, ()=>rowsAugm),
     el('div',{class:'help', style:'margin-top:-8px;margin-bottom:12px'}, 'Détecté automatiquement en comparant le salaire de base saisi d\'un mois à l\'autre.'),
     augmentations.length ? el('table',{class:'recap-table'},
       el('thead',{}, el('tr',{}, el('th',{},'Salarié'), el('th',{},'Mois'), th_num('Ancien salaire'), th_num('Nouveau salaire'), th_num('Variation'))),
@@ -1659,6 +1721,19 @@ function renderRecap(main){
   main.appendChild(el('div',{class:'card'}, el('h3',{},'Journal comptable annuel (SAGE)'),
     el('div',{class:'help', style:'margin-top:-8px;margin-bottom:12px'}, 'Génère un seul fichier Excel avec un onglet par mois (janvier à décembre), écritures débit/crédit prêtes à importer.'),
     el('button',{class:'btn gold', onClick:()=>exportEcrituresComptablesAnnuel(totauxMois, state.entreprise.annee)}, '⇩ Générer le journal annuel complet (.xlsx)')
+  ));
+
+  main.appendChild(el('div',{class:'card', style:'text-align:center'}, el('h3',{},'Tout exporter'),
+    el('div',{class:'help', style:'margin-top:-6px;margin-bottom:12px'}, 'Télécharge un seul fichier Excel contenant tous les tableaux ci-dessus, chacun sur son propre onglet.'),
+    el('button',{class:'btn gold', onClick: async ()=>{
+      try{ await ensureXLSXLib(); } catch(e){ alert(e.message); return; }
+      const wb = XLSX.utils.book_new();
+      toutesLesTables.forEach(t=>{
+        const ws = XLSX.utils.aoa_to_sheet(t.rows);
+        XLSX.utils.book_append_sheet(wb, ws, t.titre.replace(/[^a-z0-9]+/gi,'_').slice(0,28));
+      });
+      XLSX.writeFile(wb, 'Recapitulatif_annuel_'+(state.entreprise.annee||'')+'.xlsx');
+    }}, '⇩ Exporter tous les tableaux (.xlsx)')
   ));
 }
 
@@ -1680,6 +1755,21 @@ function renderParams(main){
   entCard.appendChild(el('div',{class:'grid grid-2'}, efield('raisonSociale','Raison sociale'), efield('annee','Année','number')));
   entCard.appendChild(el('div',{class:'grid grid-2',style:'margin-top:10px'}, efield('adresse','Adresse'), efield('convention','Convention collective')));
   entCard.appendChild(el('div',{class:'grid grid-3',style:'margin-top:10px'}, efield('telephone','Téléphone'), efield('fax','Fax'), efield('ninea','NINEA')));
+  const logoInput = el('input',{type:'file', accept:'image/png,image/jpeg', style:'display:none'});
+  logoInput.addEventListener('change', (e)=>{
+    const file = e.target.files[0]; if(!file) return;
+    if(file.size > 800000){ alert('Image trop lourde (max ~800 Ko). Choisissez une image plus légère.'); return; }
+    const reader = new FileReader();
+    reader.onload = (ev)=>{ ent.logo = ev.target.result; save('entreprise', ent); render(); };
+    reader.readAsDataURL(file);
+  });
+  const logoRow = el('div',{style:'margin-top:14px;display:flex;align-items:center;gap:14px'},
+    ent.logo ? el('img',{src:ent.logo, style:'height:56px;max-width:140px;object-fit:contain;border:1px solid var(--rule);border-radius:6px;background:#fff;padding:4px'}) : el('div',{class:'help'}, 'Aucun logo importé.'),
+    el('button',{class:'btn secondary', onClick:()=>logoInput.click()}, ent.logo?'Changer le logo':'⇧ Importer un logo (jpg/png)'),
+    ent.logo ? el('button',{class:'btn danger', onClick:()=>{ ent.logo=null; save('entreprise',ent); render(); }}, 'Retirer') : null,
+    logoInput
+  );
+  entCard.appendChild(el('div',{class:'field', style:'margin-top:4px'}, label('Logo de l\'entreprise'), logoRow, el('div',{class:'help', style:'margin-top:6px'}, 'Affiché sur les bulletins de paie et les documents (attestation, certificat de travail).')));
   main.appendChild(entCard);
 
   const backupCard = el('div',{class:'card'}, el('h3',{},'Sauvegarde'),
